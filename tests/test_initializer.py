@@ -56,7 +56,31 @@ class TestInitializeRepo:
         results = repo / ".autoimprove" / "results.tsv"
         assert results.exists()
         content = results.read_text()
-        assert content.startswith("experiment\t")
+        assert content.startswith("commit\tcomposite_score\tgate_passed\tstatus\telapsed_s\tdescription")
+
+    def test_creates_autoimprove_gitignore(self, repo):
+        initialize_repo(repo)
+        gitignore = repo / ".autoimprove" / ".gitignore"
+        assert gitignore.exists()
+        content = gitignore.read_text()
+        assert "run.log" in content
+        assert "experiments/" in content
+
+    def test_with_skill_creates_skill_md(self, repo):
+        initialize_repo(repo, with_skill=True)
+        skill = repo / ".agents" / "skills" / "autoimprove" / "SKILL.md"
+        assert skill.exists()
+        content = skill.read_text()
+        assert "name: autoimprove" in content
+        assert ".autoimprove/INSTRUCTIONS.md" in content
+
+    def test_without_skill_does_not_create_agents_dir(self, repo):
+        initialize_repo(repo, with_skill=False)
+        assert not (repo / ".agents").exists()
+
+    def test_invalid_duration_raises(self, repo):
+        with pytest.raises(ValueError, match="positive"):
+            initialize_repo(repo, duration=0)
 
     def test_does_not_create_program_md(self, repo):
         """program.md is agent-written, not CLI-generated."""

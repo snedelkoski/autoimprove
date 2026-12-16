@@ -1,6 +1,13 @@
 """Tests for the prompts module."""
 
-from autoimprove.prompts import INSTRUCTIONS_MD
+from autoimprove.prompts import INSTRUCTIONS_MD, SKILL_MD
+
+
+class TestSkillMd:
+    def test_has_frontmatter(self):
+        assert SKILL_MD.startswith("---\n")
+        assert "name: autoimprove" in SKILL_MD
+        assert ".autoimprove/INSTRUCTIONS.md" in SKILL_MD
 
 
 class TestInstructionsMd:
@@ -83,3 +90,12 @@ class TestInstructionsMd:
             INSTRUCTIONS_MD.format(repo_name="test", experiment_duration=300)
         except (KeyError, IndexError) as e:
             raise AssertionError(f"Unescaped brace in template: {e}")
+
+    def test_reference_harness_declares_pyyaml(self):
+        assert '# dependencies = ["pyyaml"]' in INSTRUCTIONS_MD
+
+    def test_has_gate_and_verify_guidance(self):
+        assert "gate_passed" in INSTRUCTIONS_MD
+        assert "autoimprove verify . --lock" in INSTRUCTIONS_MD
+        assert "guard_fail" in INSTRUCTIONS_MD
+        assert "PREV_HEAD" in INSTRUCTIONS_MD

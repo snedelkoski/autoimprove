@@ -31,6 +31,7 @@ class TestMainGroup:
         result = runner.invoke(main, ["--help"])
         assert result.exit_code == 0
         assert "init" in result.output
+        assert "verify" in result.output
         assert "status" in result.output
 
     def test_no_llm_options(self, runner):
@@ -73,7 +74,15 @@ class TestInit:
     def test_init_results_tsv_header(self, runner, repo):
         runner.invoke(main, ["init", str(repo)])
         content = (repo / ".autoimprove" / "results.tsv").read_text()
-        assert "experiment\tcomposite_score\tstatus\tdescription" in content
+        assert (
+            "commit\tcomposite_score\tgate_passed\tstatus\telapsed_s\tdescription"
+            in content
+        )
+
+    def test_init_with_skill(self, runner, repo):
+        result = runner.invoke(main, ["init", str(repo), "--with-skill"])
+        assert result.exit_code == 0
+        assert (repo / ".agents" / "skills" / "autoimprove" / "SKILL.md").exists()
 
     def test_init_only_creates_scaffold(self, runner, repo):
         """init only creates scaffold — agent writes program.md, config, evaluators."""
@@ -172,3 +181,117 @@ class TestStatus:
         result = runner.invoke(main, ["status", str(repo)])
         assert "0.750000" in result.output
         assert "test_suite" in result.output
+
+    def test_status_best_score_ignores_discarded_and_guard_fail(self, runner, repo):
+        runner.invoke(main, ["init", str(repo)])
+        ai_dir = repo / ".autoimprove"
+        (ai_dir / "baselines" / "baseline.json").write_text(
+            json.dumps({"composite_score": 0.5, "evaluators": []})
+        )
+        (ai_dir / "results.tsv").write_text(
+            "commit\tcomposite_score\tgate_passed\tstatus\telapsed_s\tdescription\n"
+            "base\t0.500000\ttrue\tkeep\t1.0\tbaseline\n"
+            "bad1\t0.990000\tfalse\tguard_fail\t1.0\thacked metric\n"
+            "bad2\t0.950000\ttrue\tdiscard\t1.0\ttoo complex\n"
+            "good1\t0.650000\ttrue\tkeep\t1.0\treal improvement\n"
+        )
+
+        result = runner.invoke(main, ["status", str(repo)])
+        assert result.exit_code == 0
+        assert "Best kept score: 0.650000 (+30.0% vs baseline)" in result.output
+        assert "1 discarded" in result.output
+        assert "1 guard failed" in result.output
+
+    def test_status_handles_zero_baseline_and_json_flag(self, runner, repo):
+        runner.invoke(main, ["init", str(repo)])
+        ai_dir = repo / ".autoimprove"
+        (ai_dir / "baselines" / "baseline.json").write_text(
+            json.dumps({"composite_score": 0.0, "evaluators": []})
+        )
+        (ai_dir / "results.tsv").write_text(
+            "commit\tcomposite_score\tgate_passed\tstatus\telapsed_s\tdescription\n"
+            "c1\t0.250000\ttrue\tkeep\t1.5\tfirst fix\n"
+        )
+
+        result = runner.invoke(main, ["status", str(repo)])
+        assert result.exit_code == 0
+        assert "Best kept score: 0.250000 (+0.250000 vs baseline)" in result.output
+
+        json_res = runner.invoke(main, ["status", str(repo), "--json"])
+        assert json_res.exit_code == 0
+        payload = json.loads(json_res.output)
+        assert payload["best_kept_score"] == 0.25
+        assert payload["counts"]["keep"] == 1
+
+
+def _populate_complete_setup(repo, primary_weight=3.0, secondary_weight=1.0):
+    ai_dir = repo / ".autoimprove"
+    (ai_dir / "analysis.md").write_text("# Analysis\n")
+    (ai_dir / "program.md").write_text("# Program\n")
+    (ai_dir / "eval_harness.py").write_text(
+        "# /// script\n# dependencies = ['pyyaml']\n# ///\nprint('{}')\n"
+    )
+    (ai_dir / "evaluators" / "primary.py").write_text(
+        "# /// script\n# dependencies = []\n# ///\nprint('{\"name\": \"primary\", \"score\": 1.0}')\n"
+    )
+    (ai_dir / "config.yaml").write_text(
+        "version: '1.0'\n"
+        "repo: test\n"
+        "primary_metric:\n"
+        "  name: primary\n"
+        "evaluators:\n"
+        f"  - name: primary\n    weight: {primary_weight}\n"
+        f"  - name: style\n    weight: {secondary_weight}\n"
+    )
+    (ai_dir / "baselines" / "baseline.json").write_text(
+        json.dumps({"composite_score": 0.8, "evaluators": []})
+    )
+
+
+class TestVerify:
+    def test_verify_not_initialized(self, runner, repo):
+        result = runner.invoke(main, ["verify", str(repo)])
+        assert result.exit_code != 0
+        assert "Not initialized" in result.output
+
+    def test_verify_valid_setup_and_lock(self, runner, repo):
+        runner.invoke(main, ["init", str(repo)])
+        _populate_complete_setup(repo)
+
+        res_lock = runner.invoke(main, ["verify", str(repo), "--lock"])
+        assert res_lock.exit_code == 0
+        assert "locked" in res_lock.output.lower()
+
+        baseline = json.loads(
+            (repo / ".autoimprove" / "baselines" / "baseline.json").read_text()
+        )
+        assert "harness_hashes" in baseline
+        assert "eval_harness.py" in baseline["harness_hashes"]
+
+        res_ok = runner.invoke(main, ["verify", str(repo)])
+        assert res_ok.exit_code == 0
+
+        # Tamper with evaluator -> verify must fail
+        (repo / ".autoimprove" / "evaluators" / "primary.py").write_text(
+            "# /// script\n# dependencies = []\n# ///\nprint('tampered')\n"
+        )
+        res_tamper = runner.invoke(main, ["verify", str(repo)])
+        assert res_tamper.exit_code != 0
+        assert "Modified locked harness file" in res_tamper.output
+
+    def test_verify_rejects_low_primary_weight(self, runner, repo):
+        runner.invoke(main, ["init", str(repo)])
+        _populate_complete_setup(repo, primary_weight=1.0, secondary_weight=3.0)
+
+        result = runner.invoke(main, ["verify", str(repo)])
+        assert result.exit_code != 0
+        assert "must be >= 50%" in result.output
+
+    def test_verify_rejects_missing_pep723_header(self, runner, repo):
+        runner.invoke(main, ["init", str(repo)])
+        _populate_complete_setup(repo)
+        (repo / ".autoimprove" / "evaluators" / "primary.py").write_text("print(1)\n")
+
+        result = runner.invoke(main, ["verify", str(repo)])
+        assert result.exit_code != 0
+        assert "PEP 723" in result.output

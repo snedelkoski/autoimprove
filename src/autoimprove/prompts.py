@@ -1,11 +1,35 @@
-"""The instruction document for autoimprove.
+"""The instruction documents for autoimprove.
 
-This is the entire product. When `autoimprove init` runs, it writes this
-document into .autoimprove/INSTRUCTIONS.md. A coding agent reads it, analyzes
-the repository, and creates all the artifacts needed for autonomous
-self-improvement.
+This is the entire product. When `autoimprove init` runs, it writes
+INSTRUCTIONS.md into .autoimprove/ (and optionally a SKILL.md for agent
+discovery). A coding agent reads it, analyzes the repository, and creates
+all the artifacts needed for autonomous self-improvement.
 
 No templates, no heuristics, no LLM API calls. The agent IS the intelligence.
+"""
+
+SKILL_MD = """\
+---
+name: autoimprove
+description: >
+  Sets up and runs an autonomous keep-or-revert self-improvement loop for this
+  repository using .autoimprove/INSTRUCTIONS.md and .autoimprove/program.md.
+  Use when asked to initialize, configure, resume, or run autonomous
+  improvement experiments on the project.
+---
+
+# autoimprove
+
+1. If `.autoimprove/program.md` or `.autoimprove/baselines/baseline.json` does
+   not exist yet, read `.autoimprove/INSTRUCTIONS.md` and execute Phases 1–5
+   sequentially.
+2. Run `autoimprove verify . --lock` after establishing the baseline so harness
+   checksums and evaluator weights are validated and locked.
+3. If setup is already complete, run `autoimprove verify .` and
+   `autoimprove status .`, then read `.autoimprove/program.md` and
+   `.autoimprove/results.tsv` and continue the autonomous experiment loop.
+4. Respect all protected paths, correctness gates, and the `NEVER STOP` rule
+   once the loop begins.
 """
 
 INSTRUCTIONS_MD = """\
@@ -64,6 +88,8 @@ script** and express as a **float in [0.0, 1.0]** (higher = better).
 - **Tech stack**: language, framework, package manager, test runner.
 - **How to build**: exact shell command (e.g. `cargo build`, `npm run build`, or "N/A").
 - **How to test**: exact shell command (e.g. `uv run pytest`, `npm test`).
+- **How to smoke-check**: fast (<10s) syntax/import/unit command to catch broken edits \
+before running the full evaluation budget.
 - **How to run**: exact shell command if applicable.
 - **How to evaluate the primary metric**: exact shell command and expected output format. \
 If no evaluation script exists yet, describe what one would need to do.
@@ -81,7 +107,7 @@ lint violations, high complexity functions, dead code, poor error handling, etc.
 ## Phase 2 — Design the Evaluation System
 
 You need two things: individual **evaluator scripts** and an **eval harness** that runs \
-them all and computes a composite score.
+them all and computes a composite score + correctness gate status.
 
 ### 2a. The Primary Evaluator — What Actually Matters
 
@@ -121,20 +147,20 @@ If this project is a library where the test suite IS the primary metric, that's 
 `test_suite` can be both the primary evaluator and the most heavily weighted one. But \
 make that decision consciously after analyzing what the project does, not by default.
 
-### 2b. Supplementary Evaluators (Optional)
+### 2b. Correctness Gates & Supplementary Evaluators
 
-**Default: start with just the primary evaluator.** You may add supplementary evaluators \
-later if you identify a specific dimension that matters, but do not add them preemptively. \
-Every supplementary evaluator dilutes the signal from the primary metric and biases the \
-agent toward optimizing for that evaluator instead of making the project genuinely better.
+**Default: start with just the primary evaluator (plus a correctness gate if the primary \
+metric is speed/loss/size rather than tests).** Do not add supplementary evaluators \
+preemptively — every supplementary evaluator dilutes the primary signal and encourages \
+reward hacking.
 
-The agent should decide for itself what improvements are worth pursuing — better tests, \
-cleaner code, faster performance, whatever — based on reading the codebase and thinking, \
-not because an evaluator score rewards it. If you do add a supplementary evaluator, it \
-should measure something the project's maintainers would consider a hard requirement, \
-not a nice-to-have.
-
-**Weight guidelines**: The primary evaluator must account for **at least 50%** of the \
+- **Correctness gates (`gate: true`)**: When optimizing performance, memory, or model loss, \
+mark the project's test/build evaluator with `gate: true` and `min_score: 1.0` in \
+`config.yaml`. If a gate fails, `eval_harness.py` sets `"gate_passed": false` and the \
+experiment MUST be rejected (`guard_fail`), even if the composite score increased.
+- **Anti-gaming in evaluators**: Have test evaluators record `total_tests` and `passed_tests` \
+in `details` so shrinking or skipping tests is immediately visible.
+- **Weight guidelines**: The primary evaluator must account for **at least 50%** of the \
 composite score. If you add supplementary evaluators, keep their individual weights at \
 0.5–2.0 and verify that `primary_weight / total_weight >= 0.5`.
 
@@ -152,6 +178,8 @@ one dimension.
 # dependencies = ["<any-deps>"]
 # ///
 \"\"\"<What this evaluator measures>.\"\"\"
+
+import json
 
 # ... measurement logic ...
 
@@ -194,9 +222,9 @@ type coverage) are typically fast and don't need explicit time caps.
 Create `.autoimprove/eval_harness.py` — the master evaluation script. It:
 
 1. Discovers all `*.py` files in `.autoimprove/evaluators/` (skip `_`-prefixed files).
-2. Runs each via `uv run .autoimprove/evaluators/<name>.py` with a timeout.
-3. Parses the JSON output line.
-4. Computes a weighted-average composite score.
+2. Runs each via `uv run .autoimprove/evaluators/<name>.py` with strict timeout enforcement.
+3. Parses and clamps the `[0.0, 1.0]` JSON score.
+4. Computes a weighted-average composite score and checks all `gate: true` evaluators.
 5. Prints the final result as JSON to stdout.
 
 **Reference implementation** (adapt as needed):
@@ -205,7 +233,7 @@ Create `.autoimprove/eval_harness.py` — the master evaluation script. It:
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = []
+# dependencies = ["pyyaml"]
 # ///
 \"\"\"
 autoimprove eval harness — runs all evaluators, computes composite score.
@@ -215,32 +243,60 @@ Usage: uv run .autoimprove/eval_harness.py
 \"\"\"
 
 import json
+import math
+import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 
-def run_evaluator(script: Path, cwd: Path, timeout: int = {experiment_duration},
-                  log_file=None) -> dict:
-    \"\"\"Run an evaluator, streaming stderr to terminal and log file.\"\"\"
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    \"\"\"Terminate a subprocess and its process group cleanly.\"\"\"
     try:
-        # Use Popen to stream stderr in real-time while capturing stdout for JSON
-        proc = subprocess.Popen(
-            ["uv", "run", str(script)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=str(cwd),
-        )
+        if hasattr(os, "killpg"):
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
 
-        # Read stderr line by line and forward to terminal + log
-        stderr_lines = []
-        while True:
-            line = proc.stderr.readline()
-            if not line and proc.poll() is not None:
-                break
-            if line:
+
+def run_evaluator(
+    script: Path,
+    cwd: Path,
+    timeout: int = {experiment_duration},
+    log_file=None,
+) -> dict:
+    \"\"\"Run an evaluator with real timeout enforcement, streaming stderr.\"\"\"
+    t0 = time.monotonic()
+    stderr_lines: list[str] = []
+
+    try:
+        popen_kwargs: dict = {{
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "cwd": str(cwd),
+        }}
+        if hasattr(os, "setsid"):
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(["uv", "run", str(script)], **popen_kwargs)
+
+        stdout_chunks: list[str] = []
+
+        def _drain_stdout() -> None:
+            if proc.stdout is None:
+                return
+            stdout_chunks.append(proc.stdout.read())
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            for line in proc.stderr:
                 sys.stderr.write(line)
                 sys.stderr.flush()
                 stderr_lines.append(line)
@@ -248,85 +304,145 @@ def run_evaluator(script: Path, cwd: Path, timeout: int = {experiment_duration},
                     log_file.write(line)
                     log_file.flush()
 
-        stdout, remaining_stderr = proc.stdout.read(), proc.stderr.read()
-        if remaining_stderr:
-            sys.stderr.write(remaining_stderr)
-            stderr_lines.append(remaining_stderr)
-            if log_file:
-                log_file.write(remaining_stderr)
-                log_file.flush()
+        stdout_reader = threading.Thread(target=_drain_stdout, daemon=True)
+        stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
+        stdout_reader.start()
+        stderr_reader.start()
 
-        # Check timeout (Popen doesn't enforce it, so we rely on the process finishing)
-        # For a stricter timeout, the evaluator itself should enforce its time budget
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_process_group(proc)
+            proc.wait()
+            stdout_reader.join(timeout=2)
+            stderr_reader.join(timeout=2)
+            return {{
+                "name": script.stem,
+                "score": 0.0,
+                "status": "timeout",
+                "elapsed_seconds": round(time.monotonic() - t0, 2),
+                "details": {{
+                    "error": f"timeout after {{timeout}}s",
+                    "stderr": "".join(stderr_lines)[-2000:],
+                }},
+            }}
+
+        stdout_reader.join(timeout=2)
+        stderr_reader.join(timeout=2)
+        stdout = "".join(stdout_chunks)
+        elapsed = round(time.monotonic() - t0, 2)
 
         if proc.returncode != 0:
-            return {{"name": script.stem, "score": 0.0,
-                    "details": {{"error": f"exit {{proc.returncode}}",
-                               "stderr": "".join(stderr_lines)[-2000:]}}}}
+            return {{
+                "name": script.stem,
+                "score": 0.0,
+                "status": "error",
+                "elapsed_seconds": elapsed,
+                "details": {{
+                    "error": f"exit {{proc.returncode}}",
+                    "stderr": "".join(stderr_lines)[-2000:],
+                }},
+            }}
+
         for line in reversed(stdout.strip().splitlines()):
             if line.strip().startswith("{{"):
-                return json.loads(line)
-        return {{"name": script.stem, "score": 0.0,
-                "details": {{"error": "no JSON output",
-                            "stdout": stdout[-500:]}}}}
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        return {{"name": script.stem, "score": 0.0,
-                "details": {{"error": f"timeout after {{timeout}}s"}}}}
+                payload = json.loads(line)
+                raw_score = float(payload.get("score", 0.0))
+                if not math.isfinite(raw_score):
+                    raise ValueError(f"Non-finite score: {{raw_score}}")
+                payload["score"] = max(0.0, min(1.0, raw_score))
+                payload.setdefault("name", script.stem)
+                payload["status"] = "ok"
+                payload["elapsed_seconds"] = elapsed
+                return payload
+
+        return {{
+            "name": script.stem,
+            "score": 0.0,
+            "status": "error",
+            "elapsed_seconds": elapsed,
+            "details": {{"error": "no JSON output", "stdout": stdout[-500:]}},
+        }}
     except Exception as e:
-        return {{"name": script.stem, "score": 0.0,
-                "details": {{"error": str(e)}}}}
+        return {{
+            "name": script.stem,
+            "score": 0.0,
+            "status": "error",
+            "elapsed_seconds": round(time.monotonic() - t0, 2),
+            "details": {{"error": str(e)}},
+        }}
 
 
-def main():
+def main() -> None:
     here = Path(__file__).resolve().parent
     repo = here.parent
     evaluators_dir = here / "evaluators"
     log_path = here / "run.log"
 
-    # Load weights from config if it exists, else default to 1.0
     config_path = here / "config.yaml"
-    weights = {{}}
+    eval_cfg: dict[str, dict] = {{}}
+    default_timeout = {experiment_duration}
     if config_path.exists():
-        import yaml  # only needed if config exists
+        import yaml
+
         with open(config_path) as f:
             cfg = yaml.safe_load(f) or {{}}
+        default_timeout = int(cfg.get("experiment_duration_seconds", default_timeout))
         for e in cfg.get("evaluators", []):
-            weights[e["name"]] = e.get("weight", 1.0)
+            eval_cfg[e["name"]] = e
 
-    t0 = time.time()
+    t0 = time.monotonic()
     results = []
 
-    # Open log file for the entire run — evaluator output streams here
     with open(log_path, "w") as log_file:
         for script in sorted(evaluators_dir.glob("*.py")):
             if script.name.startswith("_"):
                 continue
-            header = f"=== evaluator: {{script.name}} ===\\n"
+
+            cfg_entry = eval_cfg.get(script.stem, {{}})
+            timeout = int(cfg_entry.get("timeout", default_timeout))
+
+            header = f"=== evaluator: {{script.name}} (timeout={{timeout}}s) ===\\n"
             print(header, end="", file=sys.stderr)
             log_file.write(header)
             log_file.flush()
 
-            r = run_evaluator(script, repo, log_file=log_file)
-            r["weight"] = weights.get(r["name"], 1.0)
+            r = run_evaluator(script, repo, timeout=timeout, log_file=log_file)
+            cfg_entry = eval_cfg.get(r["name"], cfg_entry)
+            r["weight"] = float(cfg_entry.get("weight", 1.0))
+            r["gate"] = bool(cfg_entry.get("gate", False))
+            r["min_score"] = float(cfg_entry.get("min_score", 1.0)) if r["gate"] else None
             results.append(r)
 
-            footer = f"--- {{r['name']}}: score={{r['score']}} ---\\n\\n"
+            footer = (
+                f"--- {{r['name']}}: score={{r['score']:.4f}} "
+                f"status={{r['status']}} ({{r['elapsed_seconds']}}s) ---\\n\\n"
+            )
             print(footer, end="", file=sys.stderr)
             log_file.write(footer)
             log_file.flush()
 
         total_w = sum(r["weight"] for r in results)
-        composite = sum(r["score"] * r["weight"] for r in results) / total_w if total_w else 0.0
+        composite = (
+            sum(r["score"] * r["weight"] for r in results) / total_w if total_w else 0.0
+        )
+        gate_passed = all(
+            r["status"] == "ok" and r["score"] >= (r["min_score"] or 1.0)
+            for r in results
+            if r["gate"]
+        )
 
-        output = json.dumps({{
-            "composite_score": round(composite, 6),
-            "elapsed_seconds": round(time.time() - t0, 1),
-            "evaluators": results,
-        }}, indent=2)
+        output = json.dumps(
+            {{
+                "composite_score": round(composite, 6),
+                "gate_passed": gate_passed,
+                "elapsed_seconds": round(time.monotonic() - t0, 2),
+                "evaluators": results,
+            }},
+            indent=2,
+        )
         print(output)
 
-        # Append final JSON to the log
         log_file.write("\\n=== result ===\\n")
         log_file.write(output + "\\n")
 
@@ -335,17 +451,18 @@ if __name__ == "__main__":
     main()
 ```
 
-You may modify this reference implementation to fit the project. For example, if the \
-project has a long-running benchmark, increase the timeout.
+You may modify this reference implementation to fit the project before establishing the \
+baseline.
 
 **Logging**: The harness streams each evaluator's stderr to the terminal and to \
 `.autoimprove/run.log`, so you can watch progress in real time and review it later. \
 Evaluators should print meaningful progress to stderr — training steps, intermediate \
 metrics, timing info. The final JSON result is appended at the end of `run.log`.
 
-**Important:** Once you establish the baseline, the eval harness becomes fixed — do not \
-modify it during the improvement loop. It is the "ground truth" (like `prepare.py` in \
-autoresearch). If you modify it, you invalidate all previous scores.
+**Important:** Once you establish the baseline and run `autoimprove verify . --lock`, \
+the eval harness, evaluators, and `config.yaml` become fixed — do not modify them during \
+the improvement loop. They are the "ground truth" (like `prepare.py` in autoresearch). \
+Modifying them invalidates all previous scores and will fail integrity verification.
 
 ---
 
@@ -376,59 +493,69 @@ numbers. Never describe a command abstractly when you can write the exact shell 
 ### Required sections
 
 **1. Setup** — Step-by-step checklist for starting a new session:
-- Create branch `autoimprove/<tag>` (tag = today's date, e.g. `jun15`)
+- Verify a clean working tree (`git status --porcelain`)
+- Create or switch to branch `autoimprove/<tag>` (tag = today's date, e.g. `jun15`)
 - Read specific files (list them by name with one-line descriptions)
-- Verify baseline exists
+- Run `autoimprove verify .` to confirm harness integrity and baseline exist
 - Confirm and go
 
 **2. Scope** — What the agent can and cannot modify:
 - "What you CAN do" — list the editable files by name. For each file, one line saying \
 what it contains and what kind of changes are fair game.
 - "What you CANNOT do" — list protected files/dirs. Explain why (configs control the \
-build, .autoimprove/ is the evaluation system). Tests may be modified if they are \
-incorrect or if changes are absolutely necessary.
+build, `.autoimprove/eval_harness.py`, `evaluators/`, and `config.yaml` are checksum-locked). \
+Tests may be modified if they are incorrect or if changes are absolutely necessary, never to \
+game metrics.
 
 **3. Evaluation** — How to run the eval and what the output looks like:
+- The exact fast smoke-check command before full evaluation
 - The exact command: `uv run .autoimprove/eval_harness.py`
 - The exact output format (paste the actual baseline JSON, or a representative example)
-- What each evaluator measures, its weight, and its current baseline score
+- What each evaluator measures, its weight, whether it is a `gate`, and its baseline score
 - **The primary metric**: which evaluator measures what actually matters, and why
 - **Time budget**: each evaluation run completes within {experiment_duration} seconds
-- A quick command to extract just the composite score from the log
+- A quick command to extract `composite_score` and `gate_passed` from `.autoimprove/run.log`
 
-**4. The Experiment Loop** — The infinite loop, step by step:
+**4. The Experiment Loop** — The infinite loop, step by step (with safe git anchoring):
 ```
 LOOP FOREVER:
-1. Pick a focused improvement (one idea per experiment)
-2. Edit the code
-3. git commit -m "experiment: <description>"
-4. Run: uv run .autoimprove/eval_harness.py
-5. Read: cat .autoimprove/run.log (contains evaluator progress output + final JSON)
-6. If crashed: read the error, try to fix, or abandon
-7. Log to results.tsv
-8. If improved: keep the commit, update baseline
-9. If not improved: git reset --hard HEAD~1
-10. GOTO 1
+1. Review .autoimprove/results.tsv to avoid repeating failed hypotheses
+2. Record anchor: PREV_HEAD=$(git rev-parse HEAD)
+3. Pick ONE focused improvement and edit only allowed files
+4. Run fast smoke check (<10s). If broken, fix or revert immediately
+5. Stage editable files explicitly (NOT `git add -A`) and commit:
+   git commit -m "experiment: <description>"
+6. Run: uv run .autoimprove/eval_harness.py
+7. Read: cat .autoimprove/run.log (evaluator progress + final JSON)
+8. Determine status:
+   - Timed out -> timeout
+   - Non-zero/JSON error -> crash
+   - gate_passed is false -> guard_fail
+   - composite_score > best_kept_score (and simplicity holds) -> keep
+   - Otherwise -> discard
+9. If keep: keep the commit, update best_kept_score
+10. If NOT keep:
+    - Optionally save `git diff "$PREV_HEAD"..HEAD > .autoimprove/experiments/<exp>.patch`
+    - Revert safely: `git reset --hard "$PREV_HEAD"` and remove any newly created untracked code files
+11. Append row to .autoimprove/results.tsv (AFTER any git reset so history is preserved!)
+12. GOTO 1
 
 Time budget: {experiment_duration} seconds per evaluation run.
 Each experiment must be evaluable within this window.
 ```
 
-**5. Logging** — The results.tsv format:
+**5. Logging** — The `results.tsv` format:
 - Tab-separated, NOT comma-separated
-- Columns: `commit`, `composite_score`, `status`, `description`
+- Columns: `commit`, `composite_score`, `gate_passed`, `status`, `elapsed_s`, `description`
+- Allowed `status` values: `keep`, `discard`, `crash`, `timeout`, `guard_fail`
 - Include 3-4 example rows with realistic values from this project's baseline
 
-**6. Strategy** — Prioritized improvement ideas based on the baseline:
-- **Start with the primary metric.** If the project trains a model and the baseline \
-evaluator scores 0.3, improving model architecture or training loop has the highest \
-impact.
-- Focus on changes that improve the primary metric. The agent decides what approach \
-to take — there is no prescribed list of improvements.
-- The simplicity criterion: "All else equal, simpler is better. Removing code and \
-getting equal or better results is a great outcome."
-- Crash recovery: "If it's a typo, fix and re-run. If the idea is broken, log crash \
-and move on."
+**6. Strategy & Anti-Gaming** — Prioritized improvement ideas based on the baseline:
+- **Start with the primary metric.** Focus on changes with genuine impact rather than cosmetic churn.
+- **Anti-gaming rule**: Never delete assertions, mock out real work, skip tests, or game proxies to inflate scores.
+- **The simplicity criterion**: "All else equal, simpler is better. Removing code and getting equal or better results is a great outcome."
+- **Retrospection trigger**: After 3 consecutive non-`keep` runs or a suspicious `>20%` jump, re-read `results.tsv` and source files to verify there is no proxy hacking or local-optimum loop before trying the next hypothesis.
+- **Crash recovery**: "If it's a typo, fix and re-run. If the idea is broken, log `crash` and move on."
 
 **7. NEVER STOP** — The autonomy doctrine:
 ```
@@ -444,7 +571,7 @@ try more radical approaches. The loop runs until the human interrupts you.
 ## Phase 4 — Write `config.yaml`
 
 Create `.autoimprove/config.yaml` with the project metadata and evaluator configuration. \
-The eval harness reads this for evaluator weights.
+The eval harness reads this for evaluator weights, timeouts, and correctness gates.
 
 ```yaml
 version: "1.0"
@@ -457,6 +584,7 @@ tech_stack:
   framework: "<primary framework or 'none'>"
   package_manager: "<uv/npm/cargo/etc.>"
   test_command: "<exact test command>"
+  smoke_command: "<fast syntax/smoke command>"
   build_command: "<exact build command or 'none'>"
 
 editable_files:
@@ -464,7 +592,6 @@ editable_files:
   - "<file2.ext>  # one-line description"
 
 protected_paths:
-  - "tests/"
   - ".autoimprove/"
   - "<other protected paths>"
 
@@ -477,6 +604,7 @@ evaluators:
     description: "<what it measures — the primary metric>"
     weight: <float — highest weight, typically 3.0-5.0>
     timeout: {experiment_duration}
+    gate: false  # set true (with min_score: 1.0) for hard pass/fail requirements
   # Add supplementary evaluators only if genuinely needed
 ```
 
@@ -489,13 +617,17 @@ evaluators:
    uv run .autoimprove/eval_harness.py
    ```
 2. Save the output to `.autoimprove/baselines/baseline.json`.
-3. Record the baseline in `.autoimprove/results.tsv`:
+3. Verify setup and lock evaluator checksums:
+   ```bash
+   autoimprove verify . --lock
    ```
-   baseline\\t<composite_score>\\tkeep\\tbaseline — initial state
+4. Record the baseline in `.autoimprove/results.tsv`:
    ```
-4. Go back to `program.md` and fill in the actual baseline scores everywhere you left \
+   baseline\\t<composite_score>\\ttrue\\tkeep\\t<elapsed_s>\\tbaseline — initial state
+   ```
+5. Go back to `program.md` and fill in the actual baseline scores everywhere you left \
 placeholders.
-5. Read your own `program.md` and start the improvement loop.
+6. Read your own `program.md` and start the improvement loop.
 
 ---
 
@@ -512,10 +644,12 @@ matters
 - [ ] `.autoimprove/config.yaml` exists with evaluator weights (primary evaluator has \
 highest weight and accounts for >= 50%% of composite score)
 - [ ] `.autoimprove/program.md` exists with all sections filled in
-- [ ] `.autoimprove/baselines/baseline.json` exists with real scores
+- [ ] `.autoimprove/baselines/baseline.json` exists with real scores and locked `harness_hashes`
 - [ ] `.autoimprove/results.tsv` has the header row and baseline entry
+- [ ] `autoimprove verify .` exits 0
 - [ ] `program.md` contains actual baseline numbers, not placeholders
 - [ ] Primary evaluator completes within {experiment_duration} seconds
 
 Everything ready? Read `program.md` and begin.
 """
+
