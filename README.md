@@ -1,5 +1,7 @@
 # autoimprove
 
+[![CI](https://github.com/snedelkoski/autoimprove/actions/workflows/ci.yml/badge.svg)](https://github.com/snedelkoski/autoimprove/actions/workflows/ci.yml)
+
 Autonomous self-improvement for any software repo.
 
 Inspired by [karpathy/autoresearch](https://github.com/karpathy/autoresearch), generalized to work with any repository.
@@ -129,6 +131,8 @@ autoimprove status ./my-repo --json   # machine-readable output
 uv sync
 uv run pytest
 ```
+
+CI runs the test suite on Python 3.10–3.13 for every pull request and push to `main`, and builds the package to catch packaging regressions. Mark the `test` and `package` jobs as required checks in branch protection to block merges when they fail.
 
 ## License
 
