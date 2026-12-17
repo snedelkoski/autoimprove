@@ -132,7 +132,7 @@ uv sync
 uv run pytest
 ```
 
-CI runs the test suite on Python 3.10–3.13 for every pull request and push to `main`, and builds the package to catch packaging regressions. Mark the `test` and `package` jobs as required checks in branch protection to block merges when they fail.
+CI quality gates run on every pull request and push to `main`: the test suite on Python 3.10–3.13 and a package build/smoke test. Both the `test` and `package` jobs are quality gates that must pass before a PR is merged — mark them as required status checks in branch protection.
 
 ## License
 
